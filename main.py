@@ -21,17 +21,17 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # =========================
 # تنظیمات اصلی (Environment Variables در Hostless)
 # =========================
-ADMIN_ID = int(os.environ.get("ADMIN_ID", 7042880676))
+_raw_admins = os.environ.get("ADMIN_IDS") or os.environ.get("ADMIN_ID") or "7042880676"
+ADMIN_IDS = {int(x.strip()) for x in _raw_admins.split(",") if x.strip().lstrip("-").isdigit()}
+
 LINK_SECRET = os.environ.get("LINK_SECRET", "ParsaLinkSecret2026")
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 
-# آدرس Cloudflare Worker شما (مثلاً https://tg-dbx.yourname.workers.dev)
 CUSTOM_DOMAIN = os.environ.get("CUSTOM_DOMAIN", "").strip().rstrip("/")
 
-# پوشه ذخیره فایل‌ها در دراپ‌باکس (خالی = روت دراپ‌باکس)
 _raw_folder = os.environ.get("DROPBOX_FOLDER", "").strip().strip("/")
 DROPBOX_FOLDER = f"/{_raw_folder}" if _raw_folder else ""
 
@@ -60,7 +60,7 @@ for idx in ("1", "2", "3"):
         }
 
 if not ACCOUNTS:
-    raise RuntimeError("هیچ اکانت دراپ‌باکسی تنظیم نشده است! حداقل DROPBOX_REFRESH_TOKEN_1 را ست کنید.")
+    raise RuntimeError("هیچ اکانت دراپ‌باکسی تنظیم نشده است!")
 
 
 def get_dropbox_token(acc: str, force_refresh: bool = False) -> str:
@@ -274,7 +274,7 @@ app = Client(
 )
 
 transfer_semaphore = asyncio.Semaphore(1)
-CHUNK_SIZE = 4 * 1024 * 1024  # بهینه برای رم 256MB
+CHUNK_SIZE = 4 * 1024 * 1024
 
 pending_files = {}
 user_state = {}
@@ -288,7 +288,7 @@ MENU_TEXTS = {"📂 لیست فایل‌ها", "ℹ️ راهنما", "👤 مش
 
 
 def is_admin(user):
-    return user is not None and user.id == ADMIN_ID
+    return user is not None and user.id in ADMIN_IDS
 
 
 def to_english_digits(text: str) -> str:
@@ -337,9 +337,6 @@ def sanitize_filename(name: str, orig_ext: str) -> str:
     return cleaned
 
 
-# =========================
-# آپلود استریم تکه‌تکه به اکانت انتخاب‌شده Dropbox
-# =========================
 def dbx_upload_session_start(acc: str, sess: requests.Session) -> str:
     last_res = None
     for attempt in range(4):
@@ -635,7 +632,7 @@ async def run_upload_job(item, final_filename, status_msg):
 async def start_command(client, message):
     if not is_admin(message.from_user):
         return await message.reply_text("⛔ این ربات اختصاصی است و شما اجازه دسترسی ندارید.")
-    user_state.pop(ADMIN_ID, None)
+    user_state.pop(message.from_user.id, None)
 
     def fetch_all_spaces():
         lines = []
@@ -735,8 +732,9 @@ async def ask_filename_handler(client, message):
     orig_name = os.path.basename(raw_name)
     _, orig_ext = os.path.splitext(orig_name)
 
-    pid = str(message.id)
-    if len(pending_files) > 20:
+    uid = message.from_user.id
+    pid = f"{uid}_{message.id}"
+    if len(pending_files) > 30:
         pending_files.clear()
 
     pending_files[pid] = {
@@ -747,7 +745,7 @@ async def ask_filename_handler(client, message):
         "orig_ext": orig_ext,
         "chat_id": message.chat.id,
     }
-    user_state[ADMIN_ID] = {"mode": "rename", "pid": pid}
+    user_state[uid] = {"mode": "rename", "pid": pid}
 
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ ادامه با همین نام", callback_data=f"go_{pid}")],
@@ -770,14 +768,15 @@ async def text_state_handler(client, message):
     if txt in MENU_TEXTS:
         return
 
-    state = user_state.get(ADMIN_ID)
+    uid = message.from_user.id
+    state = user_state.get(uid)
     if not state:
         return await message.reply_text("فایل یا فیلمی بفرستید تا عملیات را شروع کنم.")
 
     if state["mode"] == "rename":
         pid = state["pid"]
         item = pending_files.pop(pid, None)
-        user_state.pop(ADMIN_ID, None)
+        user_state.pop(uid, None)
         if not item:
             return await message.reply_text("❌ این فایل منقضی شده، دوباره بفرستید.")
         final_name = sanitize_filename(txt, item["orig_ext"])
@@ -786,12 +785,12 @@ async def text_state_handler(client, message):
 
     elif state["mode"] == "lock_pw":
         if not CUSTOM_DOMAIN:
-            user_state.pop(ADMIN_ID, None)
+            user_state.pop(uid, None)
             return await message.reply_text("⚠️ متغیر `CUSTOM_DOMAIN` (آدرس کلودفلر) تنظیم نشده است.")
 
         acc = state["acc"]
         dbx_id = state["dbx_id"]
-        user_state.pop(ADMIN_ID, None)
+        user_state.pop(uid, None)
 
         phash = make_pw_hash(acc, dbx_id, txt)
         sig = make_hmac(f"{acc}:{dbx_id}:pw:{phash}")
@@ -809,7 +808,7 @@ async def text_state_handler(client, message):
 
     elif state["mode"] == "exp_time":
         if not CUSTOM_DOMAIN:
-            user_state.pop(ADMIN_ID, None)
+            user_state.pop(uid, None)
             return await message.reply_text("⚠️ متغیر `CUSTOM_DOMAIN` (آدرس کلودفلر) تنظیم نشده است.")
 
         num_str = to_english_digits(txt).replace(",", ".")
@@ -823,7 +822,7 @@ async def text_state_handler(client, message):
         acc = state["acc"]
         dbx_id = state["dbx_id"]
         unit = state["unit"]
-        user_state.pop(ADMIN_ID, None)
+        user_state.pop(uid, None)
 
         seconds = int(val * 60) if unit == "minutes" else int(val * 3600)
         if seconds < 10:
@@ -850,15 +849,16 @@ async def handle_state_buttons(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
 
+    uid = callback_query.from_user.id
     data = callback_query.data
 
     if data == "cancel_state":
-        user_state.pop(ADMIN_ID, None)
+        user_state.pop(uid, None)
         await callback_query.answer("لغو شد")
         return await callback_query.message.edit_text("❌ عملیات لغو شد.")
 
     if data in ("set_unit_minutes", "set_unit_hours"):
-        state = user_state.get(ADMIN_ID)
+        state = user_state.get(uid)
         if not state or state.get("mode") != "exp_time":
             return await callback_query.answer("این فرم منقضی شده است.", show_alert=True)
         new_unit = "minutes" if data == "set_unit_minutes" else "hours"
@@ -870,15 +870,15 @@ async def handle_state_buttons(client, callback_query):
     if data.startswith("cancel_"):
         pid = data.replace("cancel_", "", 1)
         pending_files.pop(pid, None)
-        if user_state.get(ADMIN_ID, {}).get("pid") == pid:
-            user_state.pop(ADMIN_ID, None)
+        if user_state.get(uid, {}).get("pid") == pid:
+            user_state.pop(uid, None)
         await callback_query.answer("لغو شد")
         return await callback_query.message.edit_text("❌ عملیات آپلود این فایل لغو شد.")
 
     pid = data.replace("go_", "", 1)
     item = pending_files.pop(pid, None)
-    if user_state.get(ADMIN_ID, {}).get("pid") == pid:
-        user_state.pop(ADMIN_ID, None)
+    if user_state.get(uid, {}).get("pid") == pid:
+        user_state.pop(uid, None)
     if not item:
         return await callback_query.answer("این درخواست منقضی شده است.", show_alert=True)
 
@@ -894,20 +894,20 @@ async def handle_special_links(client, callback_query):
     if not CUSTOM_DOMAIN:
         return await callback_query.answer("ابتدا متغیر CUSTOM_DOMAIN (آدرس ورکر کلودفلر) را ست کنید.", show_alert=True)
 
-    data = callback_query.data
-    parts = data.split("_", 2)
+    uid = callback_query.from_user.id
+    parts = callback_query.data.split("_", 2)
     if len(parts) != 3:
         return await callback_query.answer("فرمت نامعتبر است.", show_alert=True)
     action, acc, dbx_id = parts
 
     if action == "exp":
-        user_state[ADMIN_ID] = {"mode": "exp_time", "acc": acc, "dbx_id": dbx_id, "unit": "hours"}
+        user_state[uid] = {"mode": "exp_time", "acc": acc, "dbx_id": dbx_id, "unit": "hours"}
         text, kb = build_exp_prompt("hours")
         await callback_query.answer()
         await callback_query.message.reply_text(text, reply_markup=kb)
 
     elif action == "lock":
-        user_state[ADMIN_ID] = {"mode": "lock_pw", "acc": acc, "dbx_id": dbx_id}
+        user_state[uid] = {"mode": "lock_pw", "acc": acc, "dbx_id": dbx_id}
         await callback_query.answer()
         await callback_query.message.reply_text("🔑 **لطفاً رمز عبور دلخواه برای این فایل را ارسال کنید:**")
 
@@ -995,6 +995,6 @@ async def handle_delete_file(client, callback_query):
 
 
 if __name__ == "__main__":
-    print("🚀 Starting health server & Telegram bot (Multi-Dropbox + Cloudflare)...")
+    print("🚀 Starting health server & Telegram bot (Multi-User + Multi-Dropbox + Cloudflare)...")
     threading.Thread(target=run_web_server, daemon=True).start()
     app.run()
