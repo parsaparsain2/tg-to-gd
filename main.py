@@ -1,7 +1,6 @@
 import os
 import re
 import gc
-import html
 import json
 import time
 import hmac
@@ -12,8 +11,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 import requests
 import uvicorn
-from fastapi import FastAPI, Form
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup
 import urllib3
@@ -30,55 +28,72 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 
-# تنظیمات Dropbox API
-DROPBOX_APP_KEY = os.environ["DROPBOX_APP_KEY"]
-DROPBOX_APP_SECRET = os.environ["DROPBOX_APP_SECRET"]
-DROPBOX_REFRESH_TOKEN = os.environ["DROPBOX_REFRESH_TOKEN"]
+# آدرس Cloudflare Worker شما (مثلاً https://tg-dbx.yourname.workers.dev)
+CUSTOM_DOMAIN = os.environ.get("CUSTOM_DOMAIN", "").strip().rstrip("/")
 
-# پوشه ذخیره فایل‌ها در دراپ‌باکس (خالی = روت، یا مثلاً TelegramBot)
+# پوشه ذخیره فایل‌ها در دراپ‌باکس (خالی = روت دراپ‌باکس)
 _raw_folder = os.environ.get("DROPBOX_FOLDER", "").strip().strip("/")
 DROPBOX_FOLDER = f"/{_raw_folder}" if _raw_folder else ""
 
-# آدرس سرویس شما روی Hostless (مثلاً https://my-bot.hostless.app)
-BASE_URL = (os.environ.get("BASE_URL") or os.environ.get("CUSTOM_DOMAIN") or "").rstrip("/")
-
 # =========================
-# مدیریت توکن Dropbox (Auto Refresh)
+# تنظیمات مولتی‌اکانت Dropbox (تا ۳ اکانت)
 # =========================
-_token_lock = threading.Lock()
-_cached_token = {"access_token": None, "expires_at": 0.0}
+DEFAULT_APP_KEY = os.environ.get("DROPBOX_APP_KEY", "").strip()
+DEFAULT_APP_SECRET = os.environ.get("DROPBOX_APP_SECRET", "").strip()
+
+ACCOUNTS: dict[str, dict] = {}
+for idx in ("1", "2", "3"):
+    app_key = os.environ.get(f"DROPBOX_APP_KEY_{idx}", DEFAULT_APP_KEY).strip()
+    app_secret = os.environ.get(f"DROPBOX_APP_SECRET_{idx}", DEFAULT_APP_SECRET).strip()
+    refresh_token = os.environ.get(f"DROPBOX_REFRESH_TOKEN_{idx}", "").strip()
+    if idx == "1" and not refresh_token:
+        refresh_token = os.environ.get("DROPBOX_REFRESH_TOKEN", "").strip()
+
+    if app_key and app_secret and refresh_token:
+        ACCOUNTS[idx] = {
+            "app_key": app_key,
+            "app_secret": app_secret,
+            "refresh_token": refresh_token,
+            "lock": threading.Lock(),
+            "access_token": None,
+            "expires_at": 0.0,
+        }
+
+if not ACCOUNTS:
+    raise RuntimeError("هیچ اکانت دراپ‌باکسی تنظیم نشده است! حداقل DROPBOX_REFRESH_TOKEN_1 را ست کنید.")
 
 
-def get_dropbox_token(force_refresh: bool = False) -> str:
-    with _token_lock:
+def get_dropbox_token(acc: str, force_refresh: bool = False) -> str:
+    cfg = ACCOUNTS[acc]
+    with cfg["lock"]:
         now = time.time()
-        if not force_refresh and _cached_token["access_token"] and now < _cached_token["expires_at"]:
-            return _cached_token["access_token"]
+        if not force_refresh and cfg["access_token"] and now < cfg["expires_at"]:
+            return cfg["access_token"]
 
         res = requests.post(
             "https://api.dropboxapi.com/oauth2/token",
             data={
                 "grant_type": "refresh_token",
-                "refresh_token": DROPBOX_REFRESH_TOKEN,
-                "client_id": DROPBOX_APP_KEY,
-                "client_secret": DROPBOX_APP_SECRET,
+                "refresh_token": cfg["refresh_token"],
+                "client_id": cfg["app_key"],
+                "client_secret": cfg["app_secret"],
             },
             timeout=30,
         )
         if res.status_code != 200:
-            raise Exception(f"خطای دریافت توکن دراپ‌باکس ({res.status_code}): {res.text}")
+            raise Exception(f"خطای دریافت توکن اکانت {acc} ({res.status_code}): {res.text}")
 
         data = res.json()
-        _cached_token["access_token"] = data["access_token"]
-        _cached_token["expires_at"] = now + max(int(data.get("expires_in", 14400)) - 120, 60)
-        return _cached_token["access_token"]
+        cfg["access_token"] = data["access_token"]
+        cfg["expires_at"] = now + max(int(data.get("expires_in", 14400)) - 120, 60)
+        return cfg["access_token"]
 
 
-def dbx_rpc(endpoint: str, payload: dict | None = None):
+def dbx_rpc(acc: str, endpoint: str, payload: dict | None = None):
     url = f"https://api.dropboxapi.com/2/{endpoint}"
     res = None
     for attempt in range(2):
-        token = get_dropbox_token(force_refresh=(attempt == 1))
+        token = get_dropbox_token(acc, force_refresh=(attempt == 1))
         headers = {"Authorization": f"Bearer {token}"}
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -92,14 +107,6 @@ def dbx_rpc(endpoint: str, payload: dict | None = None):
     return res
 
 
-def dbx_get_temporary_link(file_id_or_path: str) -> tuple[str, dict]:
-    res = dbx_rpc("files/get_temporary_link", {"path": file_id_or_path})
-    if res.status_code != 200:
-        raise Exception(f"خطای دریافت لینک موقت دراپ‌باکس: {res.text}")
-    data = res.json()
-    return data["link"], data.get("metadata", {})
-
-
 def set_url_param(url: str, key: str, value: str) -> str:
     parsed = urlparse(url)
     qs = parse_qs(parsed.query, keep_blank_values=True)
@@ -109,8 +116,9 @@ def set_url_param(url: str, key: str, value: str) -> str:
     return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
 
 
-def dbx_create_or_get_shared_link(file_path_or_id: str) -> str:
+def dbx_create_or_get_shared_link(acc: str, file_path_or_id: str) -> str:
     res = dbx_rpc(
+        acc,
         "sharing/create_shared_link_with_settings",
         {"path": file_path_or_id, "settings": {"requested_visibility": "public"}},
     )
@@ -132,6 +140,7 @@ def dbx_create_or_get_shared_link(file_path_or_id: str) -> str:
             pass
 
         list_res = dbx_rpc(
+            acc,
             "sharing/list_shared_links",
             {"path": file_path_or_id, "direct_only": True},
         )
@@ -140,12 +149,13 @@ def dbx_create_or_get_shared_link(file_path_or_id: str) -> str:
             if links:
                 return links[0]["url"]
 
-    raise Exception(f"خطای ساخت لینک اشتراکی دراپ‌باکس: {res.text}")
+    raise Exception(f"خطای ساخت لینک اشتراکی اکانت {acc}: {res.text}")
 
 
-def dbx_list_files() -> list[dict]:
+def dbx_list_files_account(acc: str) -> list[dict]:
     files = []
     res = dbx_rpc(
+        acc,
         "files/list_folder",
         {"path": DROPBOX_FOLDER, "recursive": False, "include_deleted": False},
     )
@@ -156,31 +166,46 @@ def dbx_list_files() -> list[dict]:
         except Exception:
             pass
     if res.status_code != 200:
-        raise Exception(f"خطای خواندن لیست فایل‌ها: {res.text}")
+        raise Exception(f"خطای خواندن لیست فایل‌های اکانت {acc}: {res.text}")
 
     data = res.json()
-    files.extend(e for e in data.get("entries", []) if e.get(".tag") == "file")
+    for e in data.get("entries", []):
+        if e.get(".tag") == "file":
+            e["_acc"] = acc
+            files.append(e)
 
     while data.get("has_more"):
-        res = dbx_rpc("files/list_folder/continue", {"cursor": data["cursor"]})
+        res = dbx_rpc(acc, "files/list_folder/continue", {"cursor": data["cursor"]})
         if res.status_code != 200:
             break
         data = res.json()
-        files.extend(e for e in data.get("entries", []) if e.get(".tag") == "file")
-
-    files.sort(key=lambda x: x.get("size", 0), reverse=True)
+        for e in data.get("entries", []):
+            if e.get(".tag") == "file":
+                e["_acc"] = acc
+                files.append(e)
     return files
 
 
-def dbx_delete_file(file_id_or_path: str) -> None:
-    res = dbx_rpc("files/delete_v2", {"path": file_id_or_path})
+def dbx_list_all_files() -> list[dict]:
+    all_files = []
+    for acc in sorted(ACCOUNTS.keys()):
+        try:
+            all_files.extend(dbx_list_files_account(acc))
+        except Exception:
+            pass
+    all_files.sort(key=lambda x: x.get("size", 0), reverse=True)
+    return all_files
+
+
+def dbx_delete_file(acc: str, file_id_or_path: str) -> None:
+    res = dbx_rpc(acc, "files/delete_v2", {"path": file_id_or_path})
     if res.status_code != 200:
-        raise Exception(f"خطا در حذف فایل: {res.text}")
+        raise Exception(f"خطا در حذف فایل از اکانت {acc}: {res.text}")
 
 
-def dbx_get_space_info() -> tuple[int, int] | None:
+def dbx_get_space_info(acc: str) -> tuple[int, int] | None:
     try:
-        res = dbx_rpc("users/get_space_usage", None)
+        res = dbx_rpc(acc, "users/get_space_usage", None)
         if res.status_code == 200:
             data = res.json()
             used = int(data.get("used", 0))
@@ -191,211 +216,41 @@ def dbx_get_space_info() -> tuple[int, int] | None:
     return None
 
 
+def pick_best_account(file_size: int) -> str:
+    best_acc = None
+    best_free = -1
+    summary_lines = []
+
+    for acc in sorted(ACCOUNTS.keys()):
+        info = dbx_get_space_info(acc)
+        if info:
+            used, allocated = info
+            free = max(allocated - used, 0)
+            summary_lines.append(f"اکانت {acc}: {human_size(free)} آزاد")
+            if free > best_free:
+                best_free = free
+                best_acc = acc
+        elif best_acc is None:
+            best_acc = acc
+
+    if best_free >= 0 and best_free < file_size:
+        raise Exception(
+            f"فضای کافی در هیچ‌یک از اکانت‌ها وجود ندارد!\n"
+            f"حجم فایل: {human_size(file_size)}\n" + " | ".join(summary_lines)
+        )
+    return best_acc or sorted(ACCOUNTS.keys())[0]
+
+
 # =========================
-# توابع کمکی امنیتی و فرمت
-# =========================
-def make_hmac(msg: str) -> str:
-    return hmac.new(LINK_SECRET.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
-
-
-def make_pw_hash(file_id: str, password: str) -> str:
-    return hashlib.sha256(f"{file_id}:{password}:{LINK_SECRET}".encode("utf-8")).hexdigest()[:16]
-
-
-def human_size(bytes_num):
-    bytes_num = float(bytes_num or 0)
-    for unit in ["B", "KB", "MB", "GB"]:
-        if bytes_num < 1024:
-            return f"{round(bytes_num, 2)} {unit}"
-        bytes_num /= 1024
-    return f"{round(bytes_num, 2)} TB"
-
-
-# =========================
-# وب‌سرور FastAPI (Health Check + دانلود و تماشای آنلاین)
+# وب‌سرور سبک فقط برای Health Check روی Hostless
 # =========================
 api = FastAPI()
-
-
-def html_message_page(title: str, body: str, status_code: int = 200) -> HTMLResponse:
-    page = f"""<!DOCTYPE html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(title)}</title>
-<style>
-  body {{ font-family: Tahoma, sans-serif; background:#0f172a; color:#f8fafc; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; }}
-  .card {{ background:#1e293b; border-radius:14px; padding:24px; max-width:460px; width:100%; box-shadow:0 10px 30px rgba(0,0,0,.4); text-align:center; }}
-  h2 {{ margin-top:0; font-size:20px; }}
-  p {{ color:#cbd5e1; line-height:1.7; }}
-</style>
-</head>
-<body><div class="card"><h2>{html.escape(title)}</h2><p>{body}</p></div></body>
-</html>"""
-    return HTMLResponse(content=page, status_code=status_code)
-
-
-def html_password_page(file_name: str, error_msg: str = "") -> HTMLResponse:
-    err_html = f'<p style="color:#f87171;margin-bottom:12px;">{html.escape(error_msg)}</p>' if error_msg else ""
-    page = f"""<!DOCTYPE html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>لینک رمزدار</title>
-<style>
-  body {{ font-family: Tahoma, sans-serif; background:#0f172a; color:#f8fafc; display:flex; align-items:center; justify-content:center; min-height:100vh; margin:0; padding:16px; }}
-  .card {{ background:#1e293b; border-radius:14px; padding:24px; max-width:400px; width:100%; box-shadow:0 10px 30px rgba(0,0,0,.4); text-align:center; }}
-  input {{ width:100%; box-sizing:border-box; padding:12px; border-radius:8px; border:1px solid #475569; background:#0f172a; color:#fff; margin:12px 0; font-size:15px; text-align:center; }}
-  button {{ width:100%; padding:12px; border:none; border-radius:8px; background:#3b82f6; color:#fff; font-size:15px; cursor:pointer; font-weight:bold; }}
-  button:hover {{ background:#2563eb; }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <h2>🔐 فایل محافظت‌شده با رمز</h2>
-    <p style="color:#94a3b8;font-size:13px;">{html.escape(file_name)}</p>
-    {err_html}
-    <form method="post">
-      <input type="password" name="password" placeholder="رمز عبور را وارد کنید..." required autofocus>
-      <button type="submit">تایید و ادامه</button>
-    </form>
-  </div>
-</body>
-</html>"""
-    return HTMLResponse(content=page)
-
-
-def html_player_page(file_name: str, video_url: str, size_bytes: int) -> HTMLResponse:
-    safe_name = html.escape(file_name)
-    safe_url = html.escape(video_url, quote=True)
-    page = f"""<!DOCTYPE html>
-<html lang="fa" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{safe_name}</title>
-<style>
-  body {{ font-family: Tahoma, sans-serif; background:#090d16; color:#f8fafc; margin:0; padding:20px; display:flex; flex-direction:column; align-items:center; min-height:100vh; }}
-  .wrap {{ max-width:960px; width:100%; }}
-  h2 {{ font-size:17px; word-break:break-word; margin-bottom:6px; }}
-  .meta {{ color:#94a3b8; font-size:13px; margin-bottom:14px; }}
-  video {{ width:100%; max-height:75vh; background:#000; border-radius:12px; box-shadow:0 10px 30px rgba(0,0,0,.6); }}
-  .btn {{ display:inline-block; margin-top:16px; padding:10px 20px; background:#22c55e; color:#fff; text-decoration:none; border-radius:8px; font-weight:bold; font-size:14px; }}
-</style>
-</head>
-<body>
-  <div class="wrap">
-    <h2>🎬 {safe_name}</h2>
-    <div class="meta">حجم: {human_size(size_bytes)}</div>
-    <video controls playsinline preload="metadata">
-      <source src="{safe_url}">
-      مرورگر شما از پخش آنلاین این فرمت پشتیبانی نمی‌کند.
-    </video>
-    <br>
-    <a class="btn" href="{safe_url}">⬇️ دانلود مستقیم فایل</a>
-  </div>
-</body>
-</html>"""
-    return HTMLResponse(content=page)
-
-
-def verify_exp_access(file_id: str, exp: str | None, sig: str | None) -> HTMLResponse | None:
-    if exp is None and sig is None:
-        return None
-    if not exp or not sig:
-        return html_message_page("لینک نامعتبر", "پارامترهای لینک کامل نیست.", 403)
-    try:
-        exp_ts = int(exp)
-    except ValueError:
-        return html_message_page("لینک نامعتبر", "زمان انقضای لینک معتبر نیست.", 403)
-
-    expected = make_hmac(f"{file_id}:{exp_ts}")
-    if not hmac.compare_digest(sig, expected):
-        return html_message_page("لینک نامعتبر", "امضای امنیتی لینک صحیح نیست.", 403)
-    if int(time.time()) > exp_ts:
-        return html_message_page("لینک منقضی شد ⏳", "مهلت استفاده از این لینک به پایان رسیده است.", 410)
-    return None
-
-
-def verify_pw_sig(file_id: str, pw: str | None, sig: str | None) -> bool:
-    if not pw or not sig:
-        return False
-    expected = make_hmac(f"{file_id}:pw:{pw}")
-    return hmac.compare_digest(sig, expected)
 
 
 @api.get("/")
 @api.get("/health")
 def read_root():
-    return {"status": "Running", "storage": "Dropbox"}
-
-
-@api.get("/dl/{file_id:path}")
-async def web_download_get(file_id: str, exp: str | None = None, pw: str | None = None, sig: str | None = None):
-    if pw:
-        if not verify_pw_sig(file_id, pw, sig):
-            return html_message_page("لینک نامعتبر", "امضای لینک رمزدار صحیح نیست.", 403)
-        return html_password_page("فایل آماده دانلود")
-
-    err = verify_exp_access(file_id, exp, sig)
-    if err:
-        return err
-
-    try:
-        temp_link, _ = await asyncio.to_thread(dbx_get_temporary_link, file_id)
-        return RedirectResponse(url=temp_link, status_code=302)
-    except Exception as e:
-        return html_message_page("خطا", f"فایل یافت نشد یا خطایی رخ داد: {html.escape(str(e))}", 404)
-
-
-@api.post("/dl/{file_id:path}")
-async def web_download_post(file_id: str, pw: str | None = None, sig: str | None = None, password: str = Form("")):
-    if not verify_pw_sig(file_id, pw, sig):
-        return html_message_page("لینک نامعتبر", "امضای لینک رمزدار صحیح نیست.", 403)
-
-    if not hmac.compare_digest(make_pw_hash(file_id, password.strip()), pw or ""):
-        return html_password_page("فایل آماده دانلود", "❌ رمز عبور اشتباه است.")
-
-    try:
-        temp_link, _ = await asyncio.to_thread(dbx_get_temporary_link, file_id)
-        return RedirectResponse(url=temp_link, status_code=303)
-    except Exception as e:
-        return html_message_page("خطا", f"خطا در دریافت فایل: {html.escape(str(e))}", 404)
-
-
-@api.get("/watch/{file_id:path}")
-async def web_watch_get(file_id: str, exp: str | None = None, pw: str | None = None, sig: str | None = None):
-    if pw:
-        if not verify_pw_sig(file_id, pw, sig):
-            return html_message_page("لینک نامعتبر", "امضای لینک رمزدار صحیح نیست.", 403)
-        return html_password_page("پخش آنلاین ویدیو")
-
-    err = verify_exp_access(file_id, exp, sig)
-    if err:
-        return err
-
-    try:
-        temp_link, meta = await asyncio.to_thread(dbx_get_temporary_link, file_id)
-        return html_player_page(meta.get("name", "Video"), temp_link, meta.get("size", 0))
-    except Exception as e:
-        return html_message_page("خطا", f"فایل یافت نشد یا خطایی رخ داد: {html.escape(str(e))}", 404)
-
-
-@api.post("/watch/{file_id:path}")
-async def web_watch_post(file_id: str, pw: str | None = None, sig: str | None = None, password: str = Form("")):
-    if not verify_pw_sig(file_id, pw, sig):
-        return html_message_page("لینک نامعتبر", "امضای لینک رمزدار صحیح نیست.", 403)
-
-    if not hmac.compare_digest(make_pw_hash(file_id, password.strip()), pw or ""):
-        return html_password_page("پخش آنلاین ویدیو", "❌ رمز عبور اشتباه است.")
-
-    try:
-        temp_link, meta = await asyncio.to_thread(dbx_get_temporary_link, file_id)
-        return html_player_page(meta.get("name", "Video"), temp_link, meta.get("size", 0))
-    except Exception as e:
-        return html_message_page("خطا", f"خطا در دریافت فایل: {html.escape(str(e))}", 404)
+    return {"status": "Running", "accounts": sorted(ACCOUNTS.keys())}
 
 
 def run_web_server():
@@ -419,7 +274,7 @@ app = Client(
 )
 
 transfer_semaphore = asyncio.Semaphore(1)
-CHUNK_SIZE = 4 * 1024 * 1024  # 4MB بهینه برای رم 256 مگابایتی
+CHUNK_SIZE = 4 * 1024 * 1024  # بهینه برای رم 256MB
 
 pending_files = {}
 user_state = {}
@@ -444,10 +299,27 @@ def to_english_digits(text: str) -> str:
     return text
 
 
+def make_hmac(msg: str) -> str:
+    return hmac.new(LINK_SECRET.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def make_pw_hash(acc: str, dbx_id: str, password: str) -> str:
+    return hashlib.sha256(f"{acc}:{dbx_id}:{password}:{LINK_SECRET}".encode("utf-8")).hexdigest()[:16]
+
+
 def progress_bar(current, total):
     percentage = (current * 100 / total) if total else 0
     completed_blocks = int(percentage // 10)
     return "🟩" * completed_blocks + "⬜" * (10 - completed_blocks) + f" {round(percentage, 1)}%"
+
+
+def human_size(bytes_num):
+    bytes_num = float(bytes_num or 0)
+    for unit in ["B", "KB", "MB", "GB"]:
+        if bytes_num < 1024:
+            return f"{round(bytes_num, 2)} {unit}"
+        bytes_num /= 1024
+    return f"{round(bytes_num, 2)} TB"
 
 
 def is_video_file(mime_type, filename):
@@ -466,13 +338,13 @@ def sanitize_filename(name: str, orig_ext: str) -> str:
 
 
 # =========================
-# آپلود استریم تکه‌تکه به Dropbox
+# آپلود استریم تکه‌تکه به اکانت انتخاب‌شده Dropbox
 # =========================
-def dbx_upload_session_start(sess: requests.Session) -> str:
+def dbx_upload_session_start(acc: str, sess: requests.Session) -> str:
     last_res = None
     for attempt in range(4):
         try:
-            token = get_dropbox_token(force_refresh=(attempt > 0))
+            token = get_dropbox_token(acc, force_refresh=(attempt > 0))
             last_res = sess.post(
                 "https://content.dropboxapi.com/2/files/upload_session/start",
                 headers={
@@ -493,10 +365,10 @@ def dbx_upload_session_start(sess: requests.Session) -> str:
 
     code = last_res.status_code if last_res is not None else "NetworkError"
     body = last_res.text if last_res is not None else ""
-    raise Exception(f"خطای شروع آپلود در دراپ‌باکس ({code}): {body}")
+    raise Exception(f"خطای شروع آپلود (اکانت {acc} - {code}): {body}")
 
 
-def dbx_upload_session_append(sess: requests.Session, session_id: str, offset: int, part: bytes):
+def dbx_upload_session_append(acc: str, sess: requests.Session, session_id: str, offset: int, part: bytes):
     api_arg = json.dumps(
         {"cursor": {"session_id": session_id, "offset": offset}, "close": False},
         ensure_ascii=True,
@@ -505,7 +377,7 @@ def dbx_upload_session_append(sess: requests.Session, session_id: str, offset: i
     for attempt in range(5):
         try:
             need_refresh = (attempt == 1 and last_res is not None and last_res.status_code == 401)
-            token = get_dropbox_token(force_refresh=need_refresh)
+            token = get_dropbox_token(acc, force_refresh=need_refresh)
             last_res = sess.post(
                 "https://content.dropboxapi.com/2/files/upload_session/append_v2",
                 headers={
@@ -536,10 +408,10 @@ def dbx_upload_session_append(sess: requests.Session, session_id: str, offset: i
 
     code = last_res.status_code if last_res is not None else "NetworkError"
     body = last_res.text if last_res is not None else ""
-    raise Exception(f"خطای ارسال تکه به دراپ‌باکس ({code}): {body}")
+    raise Exception(f"خطای ارسال تکه (اکانت {acc} - {code}): {body}")
 
 
-def dbx_upload_session_finish(sess: requests.Session, session_id: str, total_size: int, dropbox_path: str) -> dict:
+def dbx_upload_session_finish(acc: str, sess: requests.Session, session_id: str, total_size: int, dropbox_path: str) -> dict:
     api_arg = json.dumps(
         {
             "cursor": {"session_id": session_id, "offset": total_size},
@@ -556,7 +428,7 @@ def dbx_upload_session_finish(sess: requests.Session, session_id: str, total_siz
     for attempt in range(4):
         try:
             need_refresh = (attempt == 1 and last_res is not None and last_res.status_code == 401)
-            token = get_dropbox_token(force_refresh=need_refresh)
+            token = get_dropbox_token(acc, force_refresh=need_refresh)
             last_res = sess.post(
                 "https://content.dropboxapi.com/2/files/upload_session/finish",
                 headers={
@@ -579,11 +451,11 @@ def dbx_upload_session_finish(sess: requests.Session, session_id: str, total_siz
     code = last_res.status_code if last_res is not None else "NetworkError"
     body = last_res.text if last_res is not None else ""
     if "insufficient_space" in body:
-        raise Exception("فضای حساب رایگان دراپ‌باکس شما (۲ گیگابایت) پر شده است! تعدادی فایل حذف کنید.")
-    raise Exception(f"خطای نهایی‌سازی فایل در دراپ‌باکس ({code}): {body}")
+        raise Exception(f"فضای اکانت {acc} پر شده است!")
+    raise Exception(f"خطای نهایی‌سازی فایل (اکانت {acc} - {code}): {body}")
 
 
-async def stream_telegram_to_dropbox(file_id, file_size, dropbox_path, status_msg) -> dict:
+async def stream_telegram_to_dropbox(acc: str, file_id: str, file_size: int, dropbox_path: str, status_msg) -> dict:
     queue = asyncio.Queue(maxsize=2)
     uploaded_bytes = 0
     last_ui_time = 0.0
@@ -617,13 +489,13 @@ async def stream_telegram_to_dropbox(file_id, file_size, dropbox_path, status_ms
     async def dropbox_uploader():
         nonlocal uploaded_bytes, last_ui_time, final_meta
         with requests.Session() as sess:
-            session_id = await asyncio.to_thread(dbx_upload_session_start, sess)
+            session_id = await asyncio.to_thread(dbx_upload_session_start, acc, sess)
             while True:
                 item = await queue.get()
                 if item is None:
                     break
                 part, offset = item
-                await asyncio.to_thread(dbx_upload_session_append, sess, session_id, offset, part)
+                await asyncio.to_thread(dbx_upload_session_append, acc, sess, session_id, offset, part)
                 uploaded_bytes += len(part)
                 del part
 
@@ -632,7 +504,7 @@ async def stream_telegram_to_dropbox(file_id, file_size, dropbox_path, status_ms
                     last_ui_time = now
                     try:
                         await status_msg.edit_text(
-                            f"🚀 **در حال انتقال مستقیم به دراپ‌باکس...**\n\n"
+                            f"🚀 **در حال انتقال مستقیم به دراپ‌باکس (اکانت #{acc})...**\n\n"
                             f"{progress_bar(uploaded_bytes, file_size)}\n"
                             f"📊 {human_size(uploaded_bytes)} از {human_size(file_size)}"
                         )
@@ -640,7 +512,7 @@ async def stream_telegram_to_dropbox(file_id, file_size, dropbox_path, status_ms
                         pass
 
             final_meta = await asyncio.to_thread(
-                dbx_upload_session_finish, sess, session_id, file_size, dropbox_path
+                dbx_upload_session_finish, acc, sess, session_id, file_size, dropbox_path
             )
 
     dl_task = asyncio.create_task(tg_downloader())
@@ -701,45 +573,47 @@ async def run_upload_job(item, final_filename, status_msg):
 
     async with transfer_semaphore:
         try:
+            acc = await asyncio.to_thread(pick_best_account, file_size)
             dropbox_path = f"{DROPBOX_FOLDER}/{final_filename}"
-            await status_msg.edit_text(f"🚀 **شروع انتقال مستقیم به دراپ‌باکس ({human_size(file_size)})...**")
+            await status_msg.edit_text(f"🚀 **شروع انتقال به اکانت دراپ‌باکس #{acc} ({human_size(file_size)})...**")
 
-            meta = await stream_telegram_to_dropbox(file_id, file_size, dropbox_path, status_msg)
+            meta = await stream_telegram_to_dropbox(acc, file_id, file_size, dropbox_path, status_msg)
             dbx_id = meta.get("id")
             actual_name = meta.get("name", final_filename)
             if not dbx_id:
                 return await status_msg.edit_text("❌ خطا: دراپ‌باکس شناسه معتبری برنگرداند.")
 
-            shared_url = await asyncio.to_thread(dbx_create_or_get_shared_link, dbx_id)
+            shared_url = await asyncio.to_thread(dbx_create_or_get_shared_link, acc, dbx_id)
             dbx_direct_dl = set_url_param(shared_url, "dl", "1")
-            dbx_raw_stream = set_url_param(shared_url, "raw", "1")
 
             kb = []
             text = (
-                f"✅ **فایل با موفقیت در دراپ‌باکس آپلود شد!**\n\n"
+                f"✅ **فایل با موفقیت آپلود شد!**\n\n"
+                f"☁️ اکانت: **Dropbox #{acc}**\n"
                 f"📦 نام: `{actual_name}`\n"
                 f"📐 حجم: `{human_size(file_size)}`\n\n"
                 f"📥 **لینک مستقیم دراپ‌باکس:**\n`{dbx_direct_dl}`"
             )
 
-            if BASE_URL:
-                fast_dl = f"{BASE_URL}/dl/{dbx_id}"
-                watch_link = f"{BASE_URL}/watch/{dbx_id}"
+            if CUSTOM_DOMAIN:
+                cf_dl_link = f"{CUSTOM_DOMAIN}/dl/{acc}/{dbx_id}"
+                watch_link = f"{CUSTOM_DOMAIN}/watch/{acc}/{dbx_id}"
+
                 if is_video_file(mime_type, actual_name):
-                    kb.append([InlineKeyboardButton("🎬 تماشای آنلاین فیلم", url=watch_link)])
-                    text += f"\n\n🎬 **تماشای آنلاین:**\n`{watch_link}`"
-                kb.append([InlineKeyboardButton("⚡ لینک سرور ربات (تازه‌شونده)", url=fast_dl)])
+                    kb.append([InlineKeyboardButton("🎬 تماشای آنلاین فیلم (کلودفلر)", url=watch_link)])
+                    text += f"\n\n🎬 **تماشای آنلاین (کلودفلر):**\n`{watch_link}`"
+                kb.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=cf_dl_link)])
+                text += f"\n\n⚡ **دانلود پرسرعت (کلودفلر):**\n`{cf_dl_link}`"
+
                 kb.append([InlineKeyboardButton("📥 لینک مستقیم دراپ‌باکس", url=dbx_direct_dl)])
                 kb.append([
-                    InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{dbx_id}"),
-                    InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{dbx_id}"),
+                    InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{acc}_{dbx_id}"),
+                    InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{acc}_{dbx_id}"),
                 ])
             else:
-                if is_video_file(mime_type, actual_name):
-                    kb.append([InlineKeyboardButton("🎬 پخش مستقیم دراپ‌باکس", url=dbx_raw_stream)])
-                kb.append([InlineKeyboardButton("📥 دانلود مستقیم دراپ‌باکس", url=dbx_direct_dl)])
+                kb.append([InlineKeyboardButton("📥 لینک مستقیم دراپ‌باکس", url=dbx_direct_dl)])
 
-            kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{dbx_id}")])
+            kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{acc}_{dbx_id}")])
 
             await status_msg.delete()
             await app.send_message(
@@ -763,21 +637,30 @@ async def start_command(client, message):
         return await message.reply_text("⛔ این ربات اختصاصی است و شما اجازه دسترسی ندارید.")
     user_state.pop(ADMIN_ID, None)
 
-    space_txt = ""
-    space_info = await asyncio.to_thread(dbx_get_space_info)
-    if space_info:
-        used, allocated = space_info
-        free = max(allocated - used, 0)
-        space_txt = (
-            f"\n\n💾 **فضای دراپ‌باکس:** `{human_size(used)}` مصرف‌شده از `{human_size(allocated)}` "
-            f"(آزاد: `{human_size(free)}`)"
-        )
+    def fetch_all_spaces():
+        lines = []
+        total_used = 0
+        total_alloc = 0
+        for acc in sorted(ACCOUNTS.keys()):
+            info = dbx_get_space_info(acc)
+            if info:
+                u, a = info
+                total_used += u
+                total_alloc += a
+                lines.append(f"• اکانت #{acc}: آزاد `{human_size(max(a - u, 0))}` از `{human_size(a)}`")
+            else:
+                lines.append(f"• اکانت #{acc}: ⚠️ خطا در خواندن وضعیت")
+        return lines, total_used, total_alloc
+
+    lines, total_used, total_alloc = await asyncio.to_thread(fetch_all_spaces)
+    total_free = max(total_alloc - total_used, 0)
+    space_block = "\n".join(lines)
 
     welcome = (
-        "👋 **به ربات انتقال مستقیم به دراپ‌باکس خوش آمدید!**\n\n"
-        "هر فایل یا فیلمی (متناسب با فضای خالی دراپ‌باکس، تا **۲ گیگابایت**) بفرستید؛ "
-        "ابتدا نام دلخواه را می‌پرسیم و سپس مستقیم به Dropbox منتقل می‌کنیم."
-        f"{space_txt}"
+        "👋 **به ربات انتقال مستقیم به دراپ‌باکس (نسخه کلودفلر + مولتی‌اکانت) خوش آمدید!**\n\n"
+        f"☁️ **وضعیت فضای اکانت‌ها ({len(ACCOUNTS)} اکانت فعال):**\n"
+        f"{space_block}\n"
+        f"📊 **مجموع فضای آزاد:** `{human_size(total_free)}` از `{human_size(total_alloc)}`"
     )
     keyboard = ReplyKeyboardMarkup(
         [["📂 لیست فایل‌ها"], ["ℹ️ راهنما", "👤 مشخصات سازنده"]],
@@ -791,11 +674,10 @@ async def help_handler(client, message):
     if not is_admin(message.from_user):
         return
     await message.reply_text(
-        "🚀 **راهنما (نسخه Dropbox):**\n"
+        "🚀 **راهنما:**\n"
         "۱. فایل را بفرستید و نام دلخواه را وارد کنید.\n"
-        "۲. فایل مستقیم و استریم (بدون ذخیره روی دیسک) در دراپ‌باکس آپلود می‌شود.\n"
-        "۳. با تنظیم `BASE_URL` روی Hostless، لینک **زمان‌دار**، **رمزدار** و **پلیر آنلاین** هم فعال می‌شود.\n"
-        "۴. با حذف فایل از بخش «📂 لیست فایل‌ها»، فضای دراپ‌باکس فوراً آزاد می‌شود."
+        "۲. ربات خودکار اکانتی که بیشترین فضای خالی دارد را انتخاب کرده و استریم آپلود می‌کند.\n"
+        "۳. تمام لینک‌های دانلود، تماشای آنلاین، زمان‌دار و رمزدار از طریق **Cloudflare Worker** سرو می‌شوند."
     )
 
 
@@ -810,21 +692,24 @@ async def creator_handler(client, message):
 async def list_files_handler(client, message):
     if not is_admin(message.from_user):
         return
-    status = await message.reply_text("🔍 **در حال خواندن لیست فایل‌های دراپ‌باکس...**")
+    status = await message.reply_text("🔍 **در حال خواندن لیست فایل‌ها از تمام اکانت‌ها...**")
     try:
-        files = await asyncio.to_thread(dbx_list_files)
+        files = await asyncio.to_thread(dbx_list_all_files)
         if not files:
             return await status.edit_text("📭 **هیچ فایلی در دراپ‌باکس یافت نشد.**")
 
         buttons = []
         for f in files[:50]:
+            acc = f["_acc"]
             size_txt = human_size(f.get("size", 0))
-            short_name = f["name"][:28] + ("..." if len(f["name"]) > 28 else "")
-            buttons.append([InlineKeyboardButton(f"📄 {short_name} ({size_txt})", callback_data=f"manage_{f['id']}")])
+            short_name = f["name"][:24] + ("..." if len(f["name"]) > 24 else "")
+            buttons.append([
+                InlineKeyboardButton(f"📄 [{acc}] {short_name} ({size_txt})", callback_data=f"manage_{acc}_{f['id']}")
+            ])
 
         await status.delete()
         await message.reply_text(
-            "📂 **فایل‌های شما در دراپ‌باکس (از حجیم‌ترین به سبک‌ترین):**",
+            "📂 **فایل‌های شما (از حجیم‌ترین به سبک‌ترین):**",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
     except Exception as e:
@@ -900,30 +785,32 @@ async def text_state_handler(client, message):
         asyncio.create_task(run_upload_job(item, final_name, status_msg))
 
     elif state["mode"] == "lock_pw":
-        if not BASE_URL:
+        if not CUSTOM_DOMAIN:
             user_state.pop(ADMIN_ID, None)
-            return await message.reply_text("⚠️ برای ساخت لینک رمزدار باید متغیر `BASE_URL` (آدرس Hostless) تنظیم شده باشد.")
+            return await message.reply_text("⚠️ متغیر `CUSTOM_DOMAIN` (آدرس کلودفلر) تنظیم نشده است.")
 
+        acc = state["acc"]
         dbx_id = state["dbx_id"]
         user_state.pop(ADMIN_ID, None)
-        phash = make_pw_hash(dbx_id, txt)
-        sig = make_hmac(f"{dbx_id}:pw:{phash}")
 
-        dl_locked = f"{BASE_URL}/dl/{dbx_id}?pw={phash}&sig={sig}"
-        watch_locked = f"{BASE_URL}/watch/{dbx_id}?pw={phash}&sig={sig}"
+        phash = make_pw_hash(acc, dbx_id, txt)
+        sig = make_hmac(f"{acc}:{dbx_id}:pw:{phash}")
+
+        dl_locked = f"{CUSTOM_DOMAIN}/dl/{acc}/{dbx_id}?pw={phash}&sig={sig}"
+        watch_locked = f"{CUSTOM_DOMAIN}/watch/{acc}/{dbx_id}?pw={phash}&sig={sig}"
 
         await message.reply_text(
-            f"🔐 **لینک رمزدار با موفقیت ساخته شد!**\n\n"
+            f"🔐 **لینک رمزدار کلودفلر ساخته شد!**\n\n"
             f"🔑 رمز عبور: `{txt}`\n\n"
             f"⚡ **لینک دانلود رمزدار:**\n`{dl_locked}`\n\n"
-            f"🎬 **لینک تماشای آنلاین رمزدار (مخصوص فیلم):**\n`{watch_locked}`",
+            f"🎬 **لینک تماشای آنلاین رمزدار:**\n`{watch_locked}`",
             disable_web_page_preview=True,
         )
 
     elif state["mode"] == "exp_time":
-        if not BASE_URL:
+        if not CUSTOM_DOMAIN:
             user_state.pop(ADMIN_ID, None)
-            return await message.reply_text("⚠️ برای ساخت لینک زمان‌دار باید متغیر `BASE_URL` (آدرس Hostless) تنظیم شده باشد.")
+            return await message.reply_text("⚠️ متغیر `CUSTOM_DOMAIN` (آدرس کلودفلر) تنظیم نشده است.")
 
         num_str = to_english_digits(txt).replace(",", ".")
         try:
@@ -933,6 +820,7 @@ async def text_state_handler(client, message):
         except ValueError:
             return await message.reply_text("❌ لطفاً فقط یک عدد مثبت و معتبر بفرستید (مثلاً `2` یا `30`).")
 
+        acc = state["acc"]
         dbx_id = state["dbx_id"]
         unit = state["unit"]
         user_state.pop(ADMIN_ID, None)
@@ -944,15 +832,15 @@ async def text_state_handler(client, message):
         display_val = int(val) if val.is_integer() else val
 
         exp = int(time.time()) + seconds
-        sig = make_hmac(f"{dbx_id}:{exp}")
-        dl_exp = f"{BASE_URL}/dl/{dbx_id}?exp={exp}&sig={sig}"
-        watch_exp = f"{BASE_URL}/watch/{dbx_id}?exp={exp}&sig={sig}"
+        sig = make_hmac(f"{acc}:{dbx_id}:{exp}")
+        dl_exp = f"{CUSTOM_DOMAIN}/dl/{acc}/{dbx_id}?exp={exp}&sig={sig}"
+        watch_exp = f"{CUSTOM_DOMAIN}/watch/{acc}/{dbx_id}?exp={exp}&sig={sig}"
 
         await message.reply_text(
-            f"⏳ **لینک زمان‌دار با موفقیت ساخته شد!**\n"
+            f"⏳ **لینک زمان‌دار کلودفلر ساخته شد!**\n"
             f"🕒 مدت اعتبار: **{display_val} {unit_fa}**\n\n"
-            f"⚡ **لینک دانلود:**\n`{dl_exp}`\n\n"
-            f"🎬 **لینک تماشای آنلاین (مخصوص فیلم):**\n`{watch_exp}`",
+            f"⚡ **لینک دانلود پرسرعت:**\n`{dl_exp}`\n\n"
+            f"🎬 **لینک تماشای آنلاین:**\n`{watch_exp}`",
             disable_web_page_preview=True,
         )
 
@@ -1003,20 +891,23 @@ async def handle_special_links(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
 
-    if not BASE_URL:
-        return await callback_query.answer("ابتدا متغیر BASE_URL (آدرس سرویس Hostless) را ست کنید.", show_alert=True)
+    if not CUSTOM_DOMAIN:
+        return await callback_query.answer("ابتدا متغیر CUSTOM_DOMAIN (آدرس ورکر کلودفلر) را ست کنید.", show_alert=True)
 
     data = callback_query.data
-    if data.startswith("exp_"):
-        dbx_id = data.replace("exp_", "", 1)
-        user_state[ADMIN_ID] = {"mode": "exp_time", "dbx_id": dbx_id, "unit": "hours"}
+    parts = data.split("_", 2)
+    if len(parts) != 3:
+        return await callback_query.answer("فرمت نامعتبر است.", show_alert=True)
+    action, acc, dbx_id = parts
+
+    if action == "exp":
+        user_state[ADMIN_ID] = {"mode": "exp_time", "acc": acc, "dbx_id": dbx_id, "unit": "hours"}
         text, kb = build_exp_prompt("hours")
         await callback_query.answer()
         await callback_query.message.reply_text(text, reply_markup=kb)
 
-    elif data.startswith("lock_"):
-        dbx_id = data.replace("lock_", "", 1)
-        user_state[ADMIN_ID] = {"mode": "lock_pw", "dbx_id": dbx_id}
+    elif action == "lock":
+        user_state[ADMIN_ID] = {"mode": "lock_pw", "acc": acc, "dbx_id": dbx_id}
         await callback_query.answer()
         await callback_query.message.reply_text("🔑 **لطفاً رمز عبور دلخواه برای این فایل را ارسال کنید:**")
 
@@ -1030,47 +921,53 @@ async def handle_file_management(client, callback_query):
     if data == "back_list":
         await callback_query.answer()
         try:
-            files = await asyncio.to_thread(dbx_list_files)
+            files = await asyncio.to_thread(dbx_list_all_files)
             if not files:
-                return await callback_query.message.edit_text("📭 **هیچ فایلی در دراپ‌باکس یافت نشد.**")
+                return await callback_query.message.edit_text("📭 **هیچ فایلی یافت نشد.**")
             buttons = []
             for f in files[:50]:
+                acc = f["_acc"]
                 size_txt = human_size(f.get("size", 0))
-                short_name = f["name"][:28] + ("..." if len(f["name"]) > 28 else "")
-                buttons.append([InlineKeyboardButton(f"📄 {short_name} ({size_txt})", callback_data=f"manage_{f['id']}")])
+                short_name = f["name"][:24] + ("..." if len(f["name"]) > 24 else "")
+                buttons.append([
+                    InlineKeyboardButton(f"📄 [{acc}] {short_name} ({size_txt})", callback_data=f"manage_{acc}_{f['id']}")
+                ])
             await callback_query.message.edit_text(
-                "📂 **فایل‌های شما در دراپ‌باکس (از حجیم‌ترین به سبک‌ترین):**",
+                "📂 **فایل‌های شما (از حجیم‌ترین به سبک‌ترین):**",
                 reply_markup=InlineKeyboardMarkup(buttons),
             )
         except Exception as e:
             await callback_query.message.edit_text(f"❌ خطا: `{str(e)}`")
         return
 
-    dbx_id = data.replace("manage_", "", 1)
+    parts = data.split("_", 2)
+    if len(parts) != 3:
+        return await callback_query.answer("شناسه نامعتبر", show_alert=True)
+    _, acc, dbx_id = parts
     await callback_query.answer()
 
     buttons = []
     try:
-        shared_url = await asyncio.to_thread(dbx_create_or_get_shared_link, dbx_id)
+        shared_url = await asyncio.to_thread(dbx_create_or_get_shared_link, acc, dbx_id)
         dbx_direct_dl = set_url_param(shared_url, "dl", "1")
     except Exception:
         dbx_direct_dl = None
 
-    if BASE_URL:
-        buttons.append([InlineKeyboardButton("🎬 تماشای آنلاین (مخصوص فیلم)", url=f"{BASE_URL}/watch/{dbx_id}")])
-        buttons.append([InlineKeyboardButton("⚡ لینک سرور ربات (تازه‌شونده)", url=f"{BASE_URL}/dl/{dbx_id}")])
+    if CUSTOM_DOMAIN:
+        buttons.append([InlineKeyboardButton("🎬 تماشای آنلاین (کلودفلر)", url=f"{CUSTOM_DOMAIN}/watch/{acc}/{dbx_id}")])
+        buttons.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=f"{CUSTOM_DOMAIN}/dl/{acc}/{dbx_id}")])
     if dbx_direct_dl:
         buttons.append([InlineKeyboardButton("📥 لینک مستقیم دراپ‌باکس", url=dbx_direct_dl)])
-    if BASE_URL:
+    if CUSTOM_DOMAIN:
         buttons.append([
-            InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{dbx_id}"),
-            InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{dbx_id}"),
+            InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{acc}_{dbx_id}"),
+            InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{acc}_{dbx_id}"),
         ])
-    buttons.append([InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{dbx_id}")])
+    buttons.append([InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{acc}_{dbx_id}")])
     buttons.append([InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")])
 
     await callback_query.message.edit_text(
-        f"🛠️ **مدیریت فایل دراپ‌باکس**\n\n🆔 شناسه: `{dbx_id}`",
+        f"🛠️ **مدیریت فایل**\n\n☁️ اکانت: **Dropbox #{acc}**\n🆔 شناسه: `{dbx_id}`",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
@@ -1080,13 +977,17 @@ async def handle_delete_file(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
 
-    dbx_id = callback_query.data.replace("del_", "", 1)
-    await callback_query.answer("⏳ در حال حذف فایل از دراپ‌باکس...")
+    parts = callback_query.data.split("_", 2)
+    if len(parts) != 3:
+        return await callback_query.answer("شناسه نامعتبر", show_alert=True)
+    _, acc, dbx_id = parts
+
+    await callback_query.answer("⏳ در حال حذف فایل...")
     try:
-        await asyncio.to_thread(dbx_delete_file, dbx_id)
+        await asyncio.to_thread(dbx_delete_file, acc, dbx_id)
         buttons = [[InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")]]
         await callback_query.message.edit_text(
-            "🗑️ **این فایل کاملاً از دراپ‌باکس حذف شد.**",
+            f"🗑️ **فایل با موفقیت از اکانت #{acc} حذف شد.**",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
     except Exception as e:
@@ -1094,6 +995,6 @@ async def handle_delete_file(client, callback_query):
 
 
 if __name__ == "__main__":
-    print("🚀 Starting web server & Telegram bot (Dropbox Edition)...")
+    print("🚀 Starting health server & Telegram bot (Multi-Dropbox + Cloudflare)...")
     threading.Thread(target=run_web_server, daemon=True).start()
     app.run()
