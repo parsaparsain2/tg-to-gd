@@ -59,7 +59,7 @@ for idx in ("1", "2", "3"):
 # حساب‌های نوع ۱ (فضای بیشتر - k1..k2)
 # =========================
 KOOFR_ACCOUNTS: dict[str, dict] = {}
-for idx in ("1", "2"):
+for idx in ("1", "2", "3", "4", "5"):
     email = os.environ.get(f"KOOFR_EMAIL_{idx}", "").strip()
     app_pass = os.environ.get(f"KOOFR_PASS_{idx}", "").strip()
     if idx == "1" and not email:
