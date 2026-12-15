@@ -8,6 +8,7 @@ import base64
 import hashlib
 import asyncio
 import threading
+import http.client
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, quote
 
 import requests
@@ -19,9 +20,6 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# =========================
-# تنظیمات اصلی (Environment Variables)
-# =========================
 _raw_admins = os.environ.get("ADMIN_IDS") or os.environ.get("ADMIN_ID") or "7042880676"
 ADMIN_IDS = {int(x.strip()) for x in _raw_admins.split(",") if x.strip().lstrip("-").isdigit()}
 LINK_SECRET = os.environ.get("LINK_SECRET", "ParsaLinkSecret2026")
@@ -33,10 +31,9 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CUSTOM_DOMAIN = os.environ.get("CUSTOM_DOMAIN", "").strip().rstrip("/")
 _raw_folder = os.environ.get("DROPBOX_FOLDER", "").strip().strip("/")
 CLOUD_FOLDER = f"/{_raw_folder}" if _raw_folder else ""
-B2_PREFIX = f"{_raw_folder}/" if _raw_folder else ""
 
 # =========================
-# پیکربندی حساب‌های فضای ابری نوع ۲ (حجم کمتر - کد d1..d3)
+# حساب‌های نوع ۲ (فضای کمتر - d1..d3)
 # =========================
 DEFAULT_APP_KEY = os.environ.get("DROPBOX_APP_KEY", "").strip()
 DEFAULT_APP_SECRET = os.environ.get("DROPBOX_APP_SECRET", "").strip()
@@ -50,7 +47,6 @@ for idx in ("1", "2", "3"):
         refresh_token = os.environ.get("DROPBOX_REFRESH_TOKEN", "").strip()
     if app_key and app_secret and refresh_token:
         DBX_ACCOUNTS[f"d{idx}"] = {
-            "label": idx,
             "app_key": app_key,
             "app_secret": app_secret,
             "refresh_token": refresh_token,
@@ -60,27 +56,25 @@ for idx in ("1", "2", "3"):
         }
 
 # =========================
-# پیکربندی حساب‌های فضای ابری نوع ۱ (محدودیت زمان/انقضا - کد b1..b2)
+# حساب‌های نوع ۱ (فضای بیشتر - k1..k2)
 # =========================
-B2_ACCOUNTS: dict[str, dict] = {}
+KOOFR_ACCOUNTS: dict[str, dict] = {}
 for idx in ("1", "2"):
-    key_id = os.environ.get(f"B2_KEY_ID_{idx}", "").strip()
-    app_key = os.environ.get(f"B2_APP_KEY_{idx}", "").strip()
-    bucket_id = os.environ.get(f"B2_BUCKET_ID_{idx}", "").strip()
-    if key_id and app_key:
-        B2_ACCOUNTS[f"b{idx}"] = {
-            "label": idx,
-            "key_id": key_id,
-            "app_key": app_key,
-            "bucket_id": bucket_id,
+    email = os.environ.get(f"KOOFR_EMAIL_{idx}", "").strip()
+    app_pass = os.environ.get(f"KOOFR_PASS_{idx}", "").strip()
+    if idx == "1" and not email:
+        email = os.environ.get("KOOFR_EMAIL", "").strip()
+    if idx == "1" and not app_pass:
+        app_pass = os.environ.get("KOOFR_PASS", "").strip()
+    if email and app_pass:
+        auth_b64 = base64.b64encode(f"{email}:{app_pass}".encode("utf-8")).decode("ascii")
+        KOOFR_ACCOUNTS[f"k{idx}"] = {
+            "email": email,
+            "auth": f"Basic {auth_b64}",
+            "mount_id": None,
             "lock": threading.Lock(),
-            "auth_token": None,
-            "api_url": None,
-            "download_url": None,
-            "expires_at": 0.0,
         }
 
-# نگاشت کوتاه برای دکمه‌های تلگرام (محدودیت ۶۴ بایت)
 file_registry: dict[str, dict] = {}
 
 
@@ -93,7 +87,7 @@ def register_file(acc: str, file_id: str, name: str = "", size: int = 0) -> str:
 
 
 # =========================
-# توابع فضای ابری نوع ۲ (d1..d3)
+# توابع حساب‌های نوع ۲ (d1..d3)
 # =========================
 def get_dbx_token(acc: str, force_refresh: bool = False) -> str:
     cfg = DBX_ACCOUNTS[acc]
@@ -203,7 +197,7 @@ def dbx_delete(acc: str, file_id: str):
 
 def pick_best_dbx(file_size: int) -> str:
     if not DBX_ACCOUNTS:
-        raise Exception("هیچ حسابی برای این فضای ابری تنظیم نشده است.")
+        raise Exception("هیچ سروری برای این فضای ابری تنظیم نشده است.")
     best_acc, best_free = None, -1
     for acc in sorted(DBX_ACCOUNTS.keys()):
         info = dbx_space(acc)
@@ -215,115 +209,92 @@ def pick_best_dbx(file_size: int) -> str:
         elif best_acc is None:
             best_acc = acc
     if best_free >= 0 and best_free < file_size:
-        raise Exception("فضای کافی در هیچ‌یک از سرورهای این بخش باقی نمانده است.")
+        raise Exception("فضای کافی در سرورهای این بخش باقی نمانده است.")
     return best_acc or sorted(DBX_ACCOUNTS.keys())[0]
 
 
 # =========================
-# توابع فضای ابری نوع ۱ (b1..b2)
+# توابع حساب‌های نوع ۱ (k1..k2)
 # =========================
-B2_FREE_QUOTA = 10 * 1024 * 1024 * 1024  # 10 GB
-B2_PART_SIZE = 6 * 1024 * 1024          # 6 MiB (> 5MB حداقل مجاز سرور)
-DBX_CHUNK_SIZE = 4 * 1024 * 1024        # 4 MiB
+def koofr_get_primary_mount(acc: str) -> dict:
+    cfg = KOOFR_ACCOUNTS[acc]
+    res = requests.get("https://app.koofr.net/api/v2/mounts", headers={"Authorization": cfg["auth"]}, timeout=30)
+    if res.status_code != 200:
+        raise Exception(f"خطای اتصال به سرور ابری ({res.status_code})")
+    raw = res.json()
+    mounts = raw.get("mounts", raw) if isinstance(raw, dict) else raw
+    primary = next((m for m in mounts if m.get("isPrimary")), mounts[0] if mounts else None)
+    if not primary:
+        raise Exception("فضای اصلی در این سرور یافت نشد.")
+    cfg["mount_id"] = primary["id"]
+    return primary
 
 
-def get_b2_auth(acc: str, force_refresh: bool = False) -> dict:
-    cfg = B2_ACCOUNTS[acc]
+def koofr_mount_id(acc: str) -> str:
+    cfg = KOOFR_ACCOUNTS[acc]
     with cfg["lock"]:
-        now = time.time()
-        if not force_refresh and cfg["auth_token"] and now < cfg["expires_at"]:
-            return cfg
-        cred = base64.b64encode(f"{cfg['key_id']}:{cfg['app_key']}".encode("utf-8")).decode("ascii")
-        res = requests.get(
-            "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
-            headers={"Authorization": f"Basic {cred}"},
-            timeout=30,
-        )
-        if res.status_code != 200:
-            raise Exception(f"خطای اتصال به سرور ابری ({res.status_code})")
-        data = res.json()
-        cfg["auth_token"] = data["authorizationToken"]
-        cfg["api_url"] = data["apiUrl"]
-        cfg["download_url"] = data["downloadUrl"]
-        if not cfg["bucket_id"]:
-            cfg["bucket_id"] = data.get("allowed", {}).get("bucketId", "")
-        if not cfg["bucket_id"]:
-            raise Exception(f"شناسه مخزن برای سرور {cfg['label']} تنظیم نشده است.")
-        cfg["expires_at"] = now + 18 * 3600
-        return cfg
+        if cfg["mount_id"]:
+            return cfg["mount_id"]
+        return koofr_get_primary_mount(acc)["id"]
 
 
-def b2_rpc(acc: str, endpoint: str, payload: dict):
-    for attempt in range(2):
-        cfg = get_b2_auth(acc, force_refresh=(attempt == 1))
-        res = requests.post(
-            f"{cfg['api_url']}/b2api/v2/{endpoint}",
-            headers={"Authorization": cfg["auth_token"]},
-            json=payload,
-            timeout=30,
-        )
-        if res.status_code == 401 and attempt == 0:
-            continue
-        return res
-    return res
-
-
-def b2_list(acc: str) -> list[dict]:
-    cfg = get_b2_auth(acc)
-    files = []
-    next_name = None
-    while True:
-        payload = {"bucketId": cfg["bucket_id"], "maxFileCount": 1000}
-        if B2_PREFIX:
-            payload["prefix"] = B2_PREFIX
-        if next_name:
-            payload["startFileName"] = next_name
-        res = b2_rpc(acc, "b2_list_file_names", payload)
-        if res.status_code != 200:
-            break
-        data = res.json()
-        for f in data.get("files", []):
-            if f.get("action") == "upload":
-                short_name = f["fileName"].rsplit("/", 1)[-1]
-                files.append({
-                    "acc": acc,
-                    "id": f["fileId"],
-                    "name": short_name,
-                    "full_name": f["fileName"],
-                    "size": int(f.get("contentLength", 0)),
-                })
-        next_name = data.get("nextFileName")
-        if not next_name:
-            break
-    return files
-
-
-def b2_space(acc: str) -> tuple[int, int] | None:
+def koofr_space(acc: str) -> tuple[int, int] | None:
     try:
-        files = b2_list(acc)
-        used = sum(f["size"] for f in files)
-        return used, B2_FREE_QUOTA
+        m = koofr_get_primary_mount(acc)
+        total = int(m.get("spaceTotal", 0))
+        used = int(m.get("spaceUsed", 0))
+        if 0 < total < 10_000_000:  # در برخی نسخه‌ها بر حسب مگابایت برمی‌گردد
+            total *= 1024 * 1024
+            used *= 1024 * 1024
+        return used, total
     except Exception:
         return None
 
 
-def b2_delete(acc: str, file_id: str, full_name: str = ""):
-    if not full_name:
-        info_res = b2_rpc(acc, "b2_get_file_info", {"fileId": file_id})
-        if info_res.status_code != 200:
-            raise Exception("فایل برای حذف یافت نشد.")
-        full_name = info_res.json()["fileName"]
-    res = b2_rpc(acc, "b2_delete_file_version", {"fileId": file_id, "fileName": full_name})
+def koofr_list(acc: str) -> list[dict]:
+    mid = koofr_mount_id(acc)
+    folder = CLOUD_FOLDER or "/"
+    res = requests.get(
+        f"https://app.koofr.net/api/v2/mounts/{mid}/files/list",
+        params={"path": folder},
+        headers={"Authorization": KOOFR_ACCOUNTS[acc]["auth"]},
+        timeout=30,
+    )
     if res.status_code != 200:
+        return []
+    raw = res.json()
+    items = raw.get("files", raw) if isinstance(raw, dict) else raw
+    prefix = "" if folder == "/" else folder.rstrip("/")
+    out = []
+    for f in items:
+        if f.get("type") == "file":
+            out.append({
+                "acc": acc,
+                "id": f"{prefix}/{f['name']}",
+                "name": f["name"],
+                "size": int(f.get("size", 0)),
+            })
+    return out
+
+
+def koofr_delete(acc: str, file_path: str):
+    mid = koofr_mount_id(acc)
+    res = requests.delete(
+        f"https://app.koofr.net/api/v2/mounts/{mid}/files/remove",
+        params={"path": file_path},
+        headers={"Authorization": KOOFR_ACCOUNTS[acc]["auth"]},
+        timeout=30,
+    )
+    if res.status_code not in (200, 204):
         raise Exception(f"خطا در حذف فایل ({res.status_code})")
 
 
-def pick_best_b2(file_size: int) -> str:
-    if not B2_ACCOUNTS:
-        raise Exception("هیچ حسابی برای این فضای ابری تنظیم نشده است.")
+def pick_best_koofr(file_size: int) -> str:
+    if not KOOFR_ACCOUNTS:
+        raise Exception("هیچ سروری برای این فضای ابری تنظیم نشده است.")
     best_acc, best_free = None, -1
-    for acc in sorted(B2_ACCOUNTS.keys()):
-        info = b2_space(acc)
+    for acc in sorted(KOOFR_ACCOUNTS.keys()):
+        info = koofr_space(acc)
         if info:
             free = max(info[1] - info[0], 0)
             if free > best_free:
@@ -332,8 +303,8 @@ def pick_best_b2(file_size: int) -> str:
         elif best_acc is None:
             best_acc = acc
     if best_free >= 0 and best_free < file_size:
-        raise Exception("فضای کافی در سرورهای این بخش وجود ندارد.")
-    return best_acc or sorted(B2_ACCOUNTS.keys())[0]
+        raise Exception("فضای کافی در سرورهای این بخش باقی نمانده است.")
+    return best_acc or sorted(KOOFR_ACCOUNTS.keys())[0]
 
 
 # =========================
@@ -362,6 +333,8 @@ asyncio.set_event_loop(loop)
 app = Client("my_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=4, in_memory=True)
 
 transfer_semaphore = asyncio.Semaphore(1)
+CHUNK_SIZE = 4 * 1024 * 1024
+
 pending_files = {}
 user_state = {}
 
@@ -422,11 +395,19 @@ def sanitize_filename(name: str, orig_ext: str) -> str:
 
 
 def acc_display_tag(acc: str) -> str:
-    return f"۱-{acc[1:]}" if acc.startswith("b") else f"۲-{acc[1:]}"
+    return f"۱-{acc[1:]}" if acc.startswith("k") else f"۲-{acc[1:]}"
+
+
+def build_public_links(acc: str, remote_id: str):
+    if acc.startswith("k"):
+        encoded = quote(remote_id.lstrip("/"), safe="/")
+    else:
+        encoded = quote(remote_id, safe=":")
+    return f"{CUSTOM_DOMAIN}/dl/{acc}/{encoded}", f"{CUSTOM_DOMAIN}/watch/{acc}/{encoded}"
 
 
 # =========================
-# آپلود استریم برای فضای نوع ۲ (d1..d3)
+# آپلود استریم نوع ۲ (d1..d3)
 # =========================
 def dbx_start(acc: str, sess: requests.Session) -> str:
     for attempt in range(4):
@@ -505,9 +486,9 @@ async def stream_to_dbx(acc: str, file_id: str, file_size: int, path: str, statu
         try:
             async for chunk in app.stream_media(file_id):
                 buf.extend(chunk)
-                while len(buf) >= DBX_CHUNK_SIZE:
-                    part = bytes(buf[:DBX_CHUNK_SIZE])
-                    del buf[:DBX_CHUNK_SIZE]
+                while len(buf) >= CHUNK_SIZE:
+                    part = bytes(buf[:CHUNK_SIZE])
+                    del buf[:CHUNK_SIZE]
                     await queue.put((part, offset))
                     offset += len(part)
             if buf:
@@ -560,131 +541,86 @@ async def stream_to_dbx(acc: str, file_id: str, file_size: int, path: str, statu
 
 
 # =========================
-# آپلود استریم برای فضای نوع ۱ (b1..b2)
+# آپلود استریم نوع ۱ (k1..k2) بدون اشغال رم
 # =========================
-def b2_single_upload(acc: str, sess: requests.Session, b2_name: str, mime_type: str, data: bytes) -> dict:
-    cfg = get_b2_auth(acc)
-    sha1 = hashlib.sha1(data).hexdigest()
-    for attempt in range(4):
+async def stream_to_koofr(acc: str, file_id: str, file_size: int, folder: str, filename: str, mime_type: str, status_msg) -> dict:
+    mid = await asyncio.to_thread(koofr_mount_id, acc)
+    if folder != "/":
         try:
-            u_res = b2_rpc(acc, "b2_get_upload_url", {"bucketId": cfg["bucket_id"]})
-            if u_res.status_code != 200:
-                time.sleep(2 * (attempt + 1))
-                continue
-            u_data = u_res.json()
-            res = sess.post(
-                u_data["uploadUrl"],
-                headers={
-                    "Authorization": u_data["authorizationToken"],
-                    "X-Bz-File-Name": quote(b2_name, safe="/"),
-                    "Content-Type": mime_type or "b2/x-auto",
-                    "Content-Length": str(len(data)),
-                    "X-Bz-Content-Sha1": sha1,
-                },
-                data=data,
-                timeout=120,
+            await asyncio.to_thread(
+                requests.post,
+                f"https://app.koofr.net/api/v2/mounts/{mid}/files/folder",
+                params={"path": "/"},
+                json={"name": folder.strip("/")},
+                headers={"Authorization": KOOFR_ACCOUNTS[acc]["auth"]},
+                timeout=20,
             )
-            if res.status_code == 200:
-                return res.json()
-        except requests.RequestException:
+        except Exception:
             pass
-        time.sleep(2 * (attempt + 1))
-    raise Exception("خطای آپلود فایل در فضای ابری")
 
+    boundary = f"----CloudBoundary{int(time.time() * 1000)}"
+    part_header = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="upload.bin"\r\n'
+        f"Content-Type: {mime_type or 'application/octet-stream'}\r\n\r\n"
+    ).encode("utf-8")
+    part_footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    total_len = len(part_header) + file_size + len(part_footer)
 
-def b2_upload_part(acc: str, sess: requests.Session, b2_file_id: str, part_num: int, part: bytes, cached_url: dict) -> str:
-    sha1 = hashlib.sha1(part).hexdigest()
-    for attempt in range(5):
-        try:
-            if not cached_url.get("url") or attempt > 0:
-                u_res = b2_rpc(acc, "b2_get_upload_part_url", {"fileId": b2_file_id})
-                if u_res.status_code != 200:
-                    time.sleep(2 * (attempt + 1))
-                    continue
-                u_data = u_res.json()
-                cached_url["url"] = u_data["uploadUrl"]
-                cached_url["token"] = u_data["authorizationToken"]
-
-            res = sess.post(
-                cached_url["url"],
-                headers={
-                    "Authorization": cached_url["token"],
-                    "X-Bz-Part-Number": str(part_num),
-                    "Content-Length": str(len(part)),
-                    "X-Bz-Content-Sha1": sha1,
-                },
-                data=part,
-                timeout=120,
-            )
-            if res.status_code == 200:
-                return sha1
-        except requests.RequestException:
-            cached_url["url"] = None
-        time.sleep(2 * (attempt + 1))
-    raise Exception("خطای ارسال تکه به سرور ابری")
-
-
-async def stream_to_b2(acc: str, file_id: str, file_size: int, b2_name: str, mime_type: str, status_msg) -> dict:
-    # فایل‌های کوچک (<= 6MB) تک‌مرحله‌ای آپلود می‌شوند
-    if file_size <= B2_PART_SIZE:
-        buf = bytearray()
-        async for chunk in app.stream_media(file_id):
-            buf.extend(chunk)
-        data = bytes(buf)
-        buf.clear()
-        if len(data) != file_size:
-            raise Exception("انتقال ناقص از تلگرام")
-        with requests.Session() as sess:
-            return await asyncio.to_thread(b2_single_upload, acc, sess, b2_name, mime_type, data)
-
-    cfg = await asyncio.to_thread(get_b2_auth, acc)
-    start_res = await asyncio.to_thread(
-        b2_rpc, acc, "b2_start_large_file",
-        {"bucketId": cfg["bucket_id"], "fileName": b2_name, "contentType": mime_type or "b2/x-auto"}
-    )
-    if start_res.status_code != 200:
-        raise Exception("خطای شروع آپلود در فضای ابری")
-    b2_file_id = start_res.json()["fileId"]
+    qs = urlencode({"path": folder, "filename": filename, "autorename": "true", "overwrite": "false", "info": "true"})
+    endpoint_path = f"/content/api/v2/mounts/{mid}/files/put?{qs}"
 
     queue = asyncio.Queue(maxsize=2)
     uploaded = 0
     last_ui = 0.0
-    sha1_list = []
+    result_meta = {}
 
     async def dl():
         buf = bytearray()
-        part_num = 1
         sent = 0
         try:
             async for chunk in app.stream_media(file_id):
                 buf.extend(chunk)
-                while len(buf) >= B2_PART_SIZE:
-                    part = bytes(buf[:B2_PART_SIZE])
-                    del buf[:B2_PART_SIZE]
-                    await queue.put((part_num, part))
-                    part_num += 1
+                while len(buf) >= CHUNK_SIZE:
+                    part = bytes(buf[:CHUNK_SIZE])
+                    del buf[:CHUNK_SIZE]
+                    await queue.put(part)
                     sent += len(part)
             if buf:
                 part = bytes(buf)
                 buf.clear()
-                await queue.put((part_num, part))
+                await queue.put(part)
                 sent += len(part)
             if sent != file_size:
                 raise Exception("انتقال ناقص از تلگرام")
         finally:
             await queue.put(None)
 
+    def send_slice(conn: http.client.HTTPSConnection, data: bytes):
+        mv = memoryview(data)
+        step = 262144
+        for pos in range(0, len(mv), step):
+            conn.send(mv[pos:pos + step])
+
     async def ul():
-        nonlocal uploaded, last_ui
-        cached_url = {}
-        with requests.Session() as sess:
+        nonlocal uploaded, last_ui, result_meta
+        conn = http.client.HTTPSConnection("app.koofr.net", timeout=120)
+        try:
+            def open_req():
+                conn.putrequest("POST", endpoint_path)
+                conn.putheader("Authorization", KOOFR_ACCOUNTS[acc]["auth"])
+                conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+                conn.putheader("Content-Length", str(total_len))
+                conn.endheaders()
+                conn.send(part_header)
+
+            await asyncio.to_thread(open_req)
+
             while True:
-                item = await queue.get()
-                if item is None:
+                part = await queue.get()
+                if part is None:
                     break
-                p_num, part = item
-                p_sha1 = await asyncio.to_thread(b2_upload_part, acc, sess, b2_file_id, p_num, part, cached_url)
-                sha1_list.append(p_sha1)
+                await asyncio.to_thread(send_slice, conn, part)
                 uploaded += len(part)
                 del part
                 now = time.time()
@@ -699,29 +635,33 @@ async def stream_to_b2(acc: str, file_id: str, file_size: int, b2_name: str, mim
                     except Exception:
                         pass
 
-    try:
-        t1, t2 = asyncio.create_task(dl()), asyncio.create_task(ul())
-        done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_EXCEPTION)
-        for t in pending:
-            t.cancel()
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
-        for t in done:
-            if t.exception():
-                raise t.exception()
+            def finish_req():
+                conn.send(part_footer)
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="ignore")
+                if resp.status not in (200, 201):
+                    raise Exception(f"خطای آپلود در فضای ابری ({resp.status})")
+                return json.loads(body) if body.strip().startswith("{") else {"name": filename}
 
-        fin_res = await asyncio.to_thread(b2_rpc, acc, "b2_finish_large_file", {"fileId": b2_file_id, "partSha1Array": sha1_list})
-        if fin_res.status_code != 200:
-            raise Exception("خطای نهایی‌سازی فایل در فضای ابری")
-        return fin_res.json()
-    except Exception:
+            result_meta = await asyncio.to_thread(finish_req)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    t1, t2 = asyncio.create_task(dl()), asyncio.create_task(ul())
+    done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_EXCEPTION)
+    for t in pending:
+        t.cancel()
         try:
-            await asyncio.to_thread(b2_rpc, acc, "b2_cancel_large_file", {"fileId": b2_file_id})
-        except Exception:
+            await t
+        except asyncio.CancelledError:
             pass
-        raise
+    for t in done:
+        if t.exception():
+            raise t.exception()
+    return result_meta
 
 
 # =========================
@@ -751,16 +691,15 @@ async def run_upload_job(item: dict, final_filename: str, cloud_type: str, statu
 
     async with transfer_semaphore:
         try:
-            if cloud_type == "exp":
-                acc = await asyncio.to_thread(pick_best_b2, file_size)
-                b2_name = f"{B2_PREFIX}{int(time.time())}_{final_filename}"
+            if cloud_type == "big":
+                acc = await asyncio.to_thread(pick_best_koofr, file_size)
+                folder = CLOUD_FOLDER or "/"
                 await status_msg.edit_text(f"🚀 **شروع انتقال به فضای ابری ({human_size(file_size)})...**")
-                meta = await stream_to_b2(acc, file_id, file_size, b2_name, mime_type, status_msg)
-                remote_id = meta.get("fileId")
-                actual_name = final_filename
+                meta = await stream_to_koofr(acc, file_id, file_size, folder, final_filename, mime_type, status_msg)
+                actual_name = meta.get("name", final_filename)
+                prefix = "" if folder == "/" else folder.rstrip("/")
+                remote_id = f"{prefix}/{actual_name}"
                 backup_dl = None
-                register_file(acc, remote_id, actual_name, file_size)
-                file_registry[hashlib.md5(f"{acc}:{remote_id}".encode()).hexdigest()[:12]]["full_name"] = meta.get("fileName", b2_name)
             else:
                 acc = await asyncio.to_thread(pick_best_dbx, file_size)
                 path = f"{CLOUD_FOLDER}/{final_filename}"
@@ -775,9 +714,6 @@ async def run_upload_job(item: dict, final_filename: str, cloud_type: str, statu
                 return await status_msg.edit_text("❌ خطا: سرور ابری شناسه معتبری صادر نکرد.")
 
             ref = register_file(acc, remote_id, actual_name, file_size)
-            if cloud_type == "exp":
-                file_registry[ref]["full_name"] = meta.get("fileName", "")
-
             kb = []
             text = (
                 f"✅ **فایل با موفقیت ذخیره شد!**\n\n"
@@ -787,8 +723,7 @@ async def run_upload_job(item: dict, final_filename: str, cloud_type: str, statu
             )
 
             if CUSTOM_DOMAIN:
-                dl_link = f"{CUSTOM_DOMAIN}/dl/{acc}/{remote_id}"
-                watch_link = f"{CUSTOM_DOMAIN}/watch/{acc}/{remote_id}"
+                dl_link, watch_link = build_public_links(acc, remote_id)
                 if is_video_file(mime_type, actual_name):
                     kb.append([InlineKeyboardButton("🎬 پخش آنلاین", url=watch_link)])
                     text += f"\n\n🎬 **پخش آنلاین:**\n`{watch_link}`"
@@ -822,7 +757,7 @@ def ask_storage_choice(pid: str, final_name: str, file_size: int):
         f"📐 حجم: `{human_size(file_size)}`"
     )
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("ذخیره در فضا ابری با محدودیت زمان و تاریخ انقضا", callback_data=f"c_exp_{pid}")],
+        [InlineKeyboardButton("ذخیره در فضای ابری با فضای بیشتر", callback_data=f"c_big_{pid}")],
         [InlineKeyboardButton("ذخیره در فضا ابری با محدودیت حجم و فضا کمتر", callback_data=f"c_min_{pid}")],
         [InlineKeyboardButton("❌ لغو", callback_data=f"cancel_{pid}")],
     ])
@@ -839,18 +774,18 @@ async def start_command(client, message):
     user_state.pop(message.from_user.id, None)
 
     def fetch_spaces():
-        b2_lines, dbx_lines = [], []
+        k_lines, d_lines = [], []
         tot_free, tot_alloc = 0, 0
-        for acc in sorted(B2_ACCOUNTS.keys()):
-            info = b2_space(acc)
+        for acc in sorted(KOOFR_ACCOUNTS.keys()):
+            info = koofr_space(acc)
             if info:
                 u, a = info
                 f = max(a - u, 0)
                 tot_free += f
                 tot_alloc += a
-                b2_lines.append(f"• سرور {acc_display_tag(acc)}: آزاد `{human_size(f)}` از `{human_size(a)}`")
+                k_lines.append(f"• سرور {acc_display_tag(acc)}: آزاد `{human_size(f)}` از `{human_size(a)}`")
             else:
-                b2_lines.append(f"• سرور {acc_display_tag(acc)}: آماده")
+                k_lines.append(f"• سرور {acc_display_tag(acc)}: خطا در خواندن وضعیت")
         for acc in sorted(DBX_ACCOUNTS.keys()):
             info = dbx_space(acc)
             if info:
@@ -858,18 +793,17 @@ async def start_command(client, message):
                 f = max(a - u, 0)
                 tot_free += f
                 tot_alloc += a
-                dbx_lines.append(f"• سرور {acc_display_tag(acc)}: آزاد `{human_size(f)}` از `{human_size(a)}`")
+                d_lines.append(f"• سرور {acc_display_tag(acc)}: آزاد `{human_size(f)}` از `{human_size(a)}`")
             else:
-                dbx_lines.append(f"• سرور {acc_display_tag(acc)}: خطا در خواندن وضعیت")
-        return b2_lines, dbx_lines, tot_free, tot_alloc
+                d_lines.append(f"• سرور {acc_display_tag(acc)}: خطا در خواندن وضعیت")
+        return k_lines, d_lines, tot_free, tot_alloc
 
-    b2_lines, dbx_lines, tot_free, tot_alloc = await asyncio.to_thread(fetch_spaces)
-
+    k_lines, d_lines, tot_free, tot_alloc = await asyncio.to_thread(fetch_spaces)
     parts = ["👋 **خوش آمدید!**\n\nفایل یا فیلم خود را بفرستید تا بعد از انتخاب نام، نوع فضای ابری را انتخاب کنید.\n"]
-    if b2_lines:
-        parts.append("⏳ **فضای ابری با محدودیت زمان و انقضا:**\n" + "\n".join(b2_lines) + "\n")
-    if dbx_lines:
-        parts.append("📦 **فضای ابری با محدودیت حجم و فضا کمتر:**\n" + "\n".join(dbx_lines) + "\n")
+    if k_lines:
+        parts.append("🌐 **فضای ابری با فضای بیشتر:**\n" + "\n".join(k_lines) + "\n")
+    if d_lines:
+        parts.append("📦 **فضای ابری با محدودیت حجم و فضا کمتر:**\n" + "\n".join(d_lines) + "\n")
     parts.append(f"📊 **مجموع فضای آزاد:** `{human_size(tot_free)}` از `{human_size(tot_alloc)}`")
 
     keyboard = ReplyKeyboardMarkup([["📂 لیست فایل‌ها"], ["ℹ️ راهنما", "👤 مشخصات سازنده"]], resize_keyboard=True)
@@ -884,7 +818,7 @@ async def help_handler(client, message):
         "🚀 **راهنما:**\n"
         "۱. فایل را بفرستید و نام دلخواه را انتخاب کنید.\n"
         "۲. نوع فضای ابری مورد نظر را انتخاب کنید.\n"
-        "۳. لینک دانلود پرسرعت، پخش آنلاین، لینک زمان‌دار و رمزدار بلافاصله آماده می‌شود."
+        "۳. لینک دانلود پر سرعت تر، پخش آنلاین، لینک زمان‌دار و رمزدار بلافاصله آماده می‌شود."
     )
 
 
@@ -897,9 +831,9 @@ async def creator_handler(client, message):
 
 def build_all_files_list():
     all_files = []
-    for acc in sorted(B2_ACCOUNTS.keys()):
+    for acc in sorted(KOOFR_ACCOUNTS.keys()):
         try:
-            all_files.extend(b2_list(acc))
+            all_files.extend(koofr_list(acc))
         except Exception:
             pass
     for acc in sorted(DBX_ACCOUNTS.keys()):
@@ -911,8 +845,6 @@ def build_all_files_list():
     buttons = []
     for f in all_files[:50]:
         ref = register_file(f["acc"], f["id"], f["name"], f["size"])
-        if "full_name" in f:
-            file_registry[ref]["full_name"] = f["full_name"]
         short_name = f["name"][:22] + ("..." if len(f["name"]) > 22 else "")
         buttons.append([InlineKeyboardButton(f"📄 [{acc_display_tag(f['acc'])}] {short_name} ({human_size(f['size'])})", callback_data=f"manage_{ref}")])
     return buttons
@@ -1007,8 +939,9 @@ async def text_state_handler(client, message):
         user_state.pop(uid, None)
         phash = make_pw_hash(acc, fid, txt)
         sig = make_hmac(f"{acc}:{fid}:pw:{phash}")
-        dl_locked = f"{CUSTOM_DOMAIN}/dl/{acc}/{fid}?pw={phash}&sig={sig}"
-        watch_locked = f"{CUSTOM_DOMAIN}/watch/{acc}/{fid}?pw={phash}&sig={sig}"
+        base_dl, base_watch = build_public_links(acc, fid)
+        dl_locked = f"{base_dl}?pw={phash}&sig={sig}"
+        watch_locked = f"{base_watch}?pw={phash}&sig={sig}"
         await message.reply_text(
             f"🔐 **لینک رمزدار ساخته شد!**\n\n🔑 رمز عبور: `{txt}`\n\n"
             f"⚡ **دانلود پر سرعت تر:**\n`{dl_locked}`\n\n"
@@ -1034,8 +967,9 @@ async def text_state_handler(client, message):
         display_val = int(val) if val.is_integer() else val
         exp = int(time.time()) + seconds
         sig = make_hmac(f"{acc}:{fid}:{exp}")
-        dl_exp = f"{CUSTOM_DOMAIN}/dl/{acc}/{fid}?exp={exp}&sig={sig}"
-        watch_exp = f"{CUSTOM_DOMAIN}/watch/{acc}/{fid}?exp={exp}&sig={sig}"
+        base_dl, base_watch = build_public_links(acc, fid)
+        dl_exp = f"{base_dl}?exp={exp}&sig={sig}"
+        watch_exp = f"{base_watch}?exp={exp}&sig={sig}"
         await message.reply_text(
             f"⏳ **لینک زمان‌دار ساخته شد!**\n🕒 مدت اعتبار: **{display_val} {unit_fa}**\n\n"
             f"⚡ **دانلود پر سرعت تر:**\n`{dl_exp}`\n\n"
@@ -1044,7 +978,7 @@ async def text_state_handler(client, message):
         )
 
 
-@app.on_callback_query(filters.regex(r"^(go_|cancel_|set_unit_|c_exp_|c_min_)"))
+@app.on_callback_query(filters.regex(r"^(go_|cancel_|set_unit_|c_big_|c_min_)"))
 async def handle_state_buttons(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
@@ -1086,8 +1020,8 @@ async def handle_state_buttons(client, callback_query):
         text, kb = ask_storage_choice(pid, item["final_name"], item["file_size"])
         return await callback_query.message.edit_text(text, reply_markup=kb)
 
-    if data.startswith("c_exp_") or data.startswith("c_min_"):
-        cloud_type = "exp" if data.startswith("c_exp_") else "min"
+    if data.startswith("c_big_") or data.startswith("c_min_"):
+        cloud_type = "big" if data.startswith("c_big_") else "min"
         pid = data.split("_", 2)[2]
         item = pending_files.pop(pid, None)
         if user_state.get(uid, {}).get("pid") == pid:
@@ -1148,8 +1082,9 @@ async def handle_file_management(client, callback_query):
     acc, fid, fname = info["acc"], info["id"], info["name"]
     buttons = []
     if CUSTOM_DOMAIN:
-        buttons.append([InlineKeyboardButton("🎬 پخش آنلاین", url=f"{CUSTOM_DOMAIN}/watch/{acc}/{fid}")])
-        buttons.append([InlineKeyboardButton("⚡ دانلود پر سرعت تر", url=f"{CUSTOM_DOMAIN}/dl/{acc}/{fid}")])
+        dl_link, watch_link = build_public_links(acc, fid)
+        buttons.append([InlineKeyboardButton("🎬 پخش آنلاین", url=watch_link)])
+        buttons.append([InlineKeyboardButton("⚡ دانلود پر سرعت تر", url=dl_link)])
 
     if acc.startswith("d"):
         try:
@@ -1185,8 +1120,8 @@ async def handle_delete_file(client, callback_query):
     await callback_query.answer("⏳ در حال حذف فایل...")
     try:
         acc, fid = info["acc"], info["id"]
-        if acc.startswith("b"):
-            await asyncio.to_thread(b2_delete, acc, fid, info.get("full_name", ""))
+        if acc.startswith("k"):
+            await asyncio.to_thread(koofr_delete, acc, fid)
         else:
             await asyncio.to_thread(dbx_delete, acc, fid)
         file_registry.pop(ref, None)
