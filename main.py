@@ -758,7 +758,7 @@ def ask_storage_choice(pid: str, final_name: str, file_size: int):
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("ذخیره در فضای ابری با فضای بیشتر", callback_data=f"c_big_{pid}")],
-        [InlineKeyboardButton("ذخیره در فضا ابری با محدودیت حجم و فضا کمتر", callback_data=f"c_min_{pid}")],
+        [InlineKeyboardButton("ذخیره در فضای ابری با فضای کمتر و پایداری بیشتر", callback_data=f"c_min_{pid}")],
         [InlineKeyboardButton("❌ لغو", callback_data=f"cancel_{pid}")],
     ])
     return text, kb
@@ -803,7 +803,7 @@ async def start_command(client, message):
     if k_lines:
         parts.append("🌐 **فضای ابری با فضای بیشتر:**\n" + "\n".join(k_lines) + "\n")
     if d_lines:
-        parts.append("📦 **فضای ابری با محدودیت حجم و فضا کمتر:**\n" + "\n".join(d_lines) + "\n")
+        parts.append("📦 **فضای ابری با فضا کمتر:**\n" + "\n".join(d_lines) + "\n")
     parts.append(f"📊 **مجموع فضای آزاد:** `{human_size(tot_free)}` از `{human_size(tot_alloc)}`")
 
     keyboard = ReplyKeyboardMarkup([["📂 لیست فایل‌ها"], ["ℹ️ راهنما", "👤 مشخصات سازنده"]], resize_keyboard=True)
@@ -902,7 +902,7 @@ async def ask_filename_handler(client, message):
     ])
     await message.reply_text(
         f"📝 **انتخاب نام فایل**\n\n📦 نام فعلی: `{orig_name}`\n📐 حجم: `{human_size(file_size)}`\n\n"
-        f"نام جدید را همینجا بفرستید *(نیازی به پسوند نیست)*، یا روی ادامه بزنید:",
+        f"نام جدید را همینجا بفرستید (نیازی به پسوند نیست)، یا روی ادامه بزنید:",
         reply_markup=kb,
     )
 
