@@ -727,8 +727,8 @@ async def run_upload_job(item: dict, final_filename: str, cloud_type: str, statu
                 if is_video_file(mime_type, actual_name):
                     kb.append([InlineKeyboardButton("🎬 پخش آنلاین", url=watch_link)])
                     text += f"\n\n🎬 **پخش آنلاین:**\n`{watch_link}`"
-                kb.append([InlineKeyboardButton("⚡ دانلود پر سرعت تر", url=dl_link)])
-                text += f"\n\n⚡ **دانلود پر سرعت تر:**\n`{dl_link}`"
+                kb.append([InlineKeyboardButton("⚡ دانلود پر سرعت", url=dl_link)])
+                text += f"\n\n⚡ **دانلود پر سرعت:**\n`{dl_link}`"
 
             if backup_dl:
                 kb.append([InlineKeyboardButton("📥 لینک مستقیم پشتیبان", url=backup_dl)])
@@ -818,7 +818,7 @@ async def help_handler(client, message):
         "🚀 **راهنما:**\n"
         "۱. فایل را بفرستید و نام دلخواه را انتخاب کنید.\n"
         "۲. نوع فضای ابری مورد نظر را انتخاب کنید.\n"
-        "۳. لینک دانلود پر سرعت تر، پخش آنلاین، لینک زمان‌دار و رمزدار بلافاصله آماده می‌شود."
+        "۳. لینک دانلود پر سرعت، پخش آنلاین، لینک زمان‌دار و رمزدار بلافاصله آماده می‌شود."
     )
 
 
@@ -944,7 +944,7 @@ async def text_state_handler(client, message):
         watch_locked = f"{base_watch}?pw={phash}&sig={sig}"
         await message.reply_text(
             f"🔐 **لینک رمزدار ساخته شد!**\n\n🔑 رمز عبور: `{txt}`\n\n"
-            f"⚡ **دانلود پر سرعت تر:**\n`{dl_locked}`\n\n"
+            f"⚡ **دانلود پر سرعت:**\n`{dl_locked}`\n\n"
             f"🎬 **پخش آنلاین:**\n`{watch_locked}`",
             disable_web_page_preview=True,
         )
@@ -972,7 +972,7 @@ async def text_state_handler(client, message):
         watch_exp = f"{base_watch}?exp={exp}&sig={sig}"
         await message.reply_text(
             f"⏳ **لینک زمان‌دار ساخته شد!**\n🕒 مدت اعتبار: **{display_val} {unit_fa}**\n\n"
-            f"⚡ **دانلود پر سرعت تر:**\n`{dl_exp}`\n\n"
+            f"⚡ **دانلود پر سرعت:**\n`{dl_exp}`\n\n"
             f"🎬 **پخش آنلاین:**\n`{watch_exp}`",
             disable_web_page_preview=True,
         )
@@ -1084,7 +1084,7 @@ async def handle_file_management(client, callback_query):
     if CUSTOM_DOMAIN:
         dl_link, watch_link = build_public_links(acc, fid)
         buttons.append([InlineKeyboardButton("🎬 پخش آنلاین", url=watch_link)])
-        buttons.append([InlineKeyboardButton("⚡ دانلود پر سرعت تر", url=dl_link)])
+        buttons.append([InlineKeyboardButton("⚡ دانلود پر سرعت", url=dl_link)])
 
     if acc.startswith("d"):
         try:
